@@ -31,6 +31,12 @@ cargo run --release
 - Polish docs: <https://luna.paganlinux.eu/docs/>
 - API index: <https://luna.paganlinux.eu/en/docs/api.html>
 
+## Screenshots
+
+![Luna Terminal](docs/images/luna-terminal.png)
+
+![Terminal settings](docs/images/luna-terminal-settings.png)
+
 ## License
 
 The code is licensed under **GPL-3.0-or-later**. The full text is in [LICENSE](LICENSE).

@@ -27,7 +27,7 @@ pub enum Scheme {
 impl Scheme {
     pub const ALL: [Scheme; 3] = [Scheme::System, Scheme::Light, Scheme::Dark];
 
-    /// Etykieta do [`libluna_i18n::tr`].
+    /// Etykieta do tłumaczenia (klucz w `LunaI18n`).
     pub fn label(self) -> &'static str {
         match self {
             Scheme::System => "System",

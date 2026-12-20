@@ -1,0 +1,25 @@
+# apps/luna-terminal — katalog tłumaczeń pakietu.
+Close Tab = Zamknij kartę
+Terminal Settings = Ustawienia terminala
+Color scheme = Motyw kolorów
+Palette = Paleta
+Font size = Rozmiar pisma
+Cursor shape = Kształt kursora
+Text color = Kolor tekstu
+Cursor color = Kolor kursora
+Midnight = Północ
+Black = Czarny
+White = Biały
+Light gray = Jasnoszary
+Solarized = Solarized
+Tango = Tango
+Underline = Podkreśl.
+Bar = Kreska
+Green = Zielony
+Amber = Bursztynowy
+Pink = Różowy
+Blue = Niebieski
+Purple = Fioletowy
+process exited = proces zakończony
+Luna Terminal: cannot start the pseudoterminal = Luna Terminal: nie można uruchomić pseudoterminala
+Esc closes this = Esc zamyka

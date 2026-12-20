@@ -17,3 +17,5 @@ pub mod term;
 pub mod ui;
 
 pub use app::run;
+
+pub mod i18n;

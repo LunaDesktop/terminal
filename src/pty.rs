@@ -9,7 +9,7 @@ use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 
 use libluna_platform::WakeHandle;
@@ -38,7 +38,8 @@ impl Pty {
     /// (przydatne w testach i do diagnostyki).
     pub fn spawn(cols: u16, rows: u16, wake: Option<WakeHandle>) -> io::Result<Self> {
         if let Ok(cmd) = std::env::var("LUNA_TERMINAL_CMD") {
-            if !cmd.trim().is_empty() {
+            // Tylko build debug: w wydaniu env nie może podmienić powłoki.
+            if cfg!(debug_assertions) && !cmd.trim().is_empty() {
                 return Self::spawn_command("/bin/sh", &["-c", &cmd], cols, rows, wake);
             }
         }
@@ -156,7 +157,7 @@ impl Pty {
         let _ = slave_name;
         set_winsize(master_raw, cols, rows);
 
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(64);
         let reader_fd = unsafe { libc::dup(master_raw) };
         if reader_fd < 0 {
             unsafe {
@@ -255,12 +256,7 @@ impl Drop for Pty {
     }
 }
 
-fn read_loop(
-    fd: OwnedFd,
-    child: libc::pid_t,
-    tx: mpsc::Sender<PtyEvent>,
-    wake: Option<WakeHandle>,
-) {
+fn read_loop(fd: OwnedFd, child: libc::pid_t, tx: SyncSender<PtyEvent>, wake: Option<WakeHandle>) {
     let mut buf = [0u8; 16 * 1024];
     loop {
         let n = unsafe {

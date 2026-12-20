@@ -1,16 +1,20 @@
 //! Pętla aplikacji terminala: PTY, wejście, zakładki, schowek, tytuł okna i rysowanie.
 
+use std::cell::RefCell;
 use std::error::Error;
 use std::process::{Command, Stdio};
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use libluna_core::style::weight;
 use libluna_core::{
-    ButtonState, Event, KeyEvent, Point, PointerButton, Rect, Size, Theme, ThemeSettings,
+    ButtonState, Color, Event, KeyEvent, Point, PointerButton, Rect, Size, Theme, ThemeSettings,
     WindowEvent,
 };
-use libluna_i18n::{set_locale, Locale};
+use libluna_i18n::LunaI18n;
 use libluna_platform::{run as run_app, AppConfig, Frame, WakeHandle};
-use libluna_render::TextEngine;
+use libluna_render::{ImageData, ShapedText, TextLayout};
 use libluna_widgets::{
     ControlsSide, HeaderBar, Menu, MenuEntry, Tab as WidgetTab, TabBar, WindowControl,
 };
@@ -64,6 +68,97 @@ enum ContextAction {
     Settings,
 }
 
+/// Odkryte księżycowe jajko: scena z animacją i podziękowaniami.
+pub struct EggState {
+    pub opened: Instant,
+    /// Silnik kształtowania tworzony przy pierwszym rysunku (skan fontów).
+    shaped: RefCell<Option<ShapedText>>,
+    /// Ostatnio wyrenderowane podziękowania (nazwa języka + treść).
+    art: RefCell<Option<EggArt>>,
+}
+
+/// Wyrenderowane napisy jednego języka. Klucz obejmuje indeks, krycie i metryki,
+/// żeby animacja nie składała tekstu w każdej klatce.
+struct EggArt {
+    key: (usize, u8, u32, u32),
+    name: Option<Arc<ImageData>>,
+    body: Option<Arc<ImageData>>,
+}
+
+impl EggState {
+    pub fn new() -> Self {
+        Self::at(Instant::now())
+    }
+
+    pub fn at(opened: Instant) -> Self {
+        Self {
+            opened,
+            shaped: RefCell::new(None),
+            art: RefCell::new(None),
+        }
+    }
+
+    /// Obrazy podziękowań dla języka `index` przy kryciu `alpha`.
+    ///
+    /// Tekst składany jest przez `cosmic-text` (shaping, bidi, fallback), więc
+    /// arabski, dewanagari, tajski czy CJK wychodzą poprawnie. Krycie jest
+    /// kwantyzowane do 1/16, żeby cache nie rósł z każdą klatką animacji.
+    pub fn art(
+        &self,
+        index: usize,
+        alpha: f32,
+        px: f32,
+        max_width: f32,
+    ) -> (Option<Arc<ImageData>>, Option<Arc<ImageData>>) {
+        let step = (alpha.clamp(0.0, 1.0) * 16.0).round() as u8;
+        if step == 0 {
+            return (None, None);
+        }
+        let index = index % libluna_core::egg::THANKS.len();
+        let key = (index, step, px.to_bits(), max_width.round() as u32);
+        let cached = self
+            .art
+            .borrow()
+            .as_ref()
+            .filter(|art| art.key == key)
+            .map(|art| (art.name.clone(), art.body.clone()));
+        if let Some(pair) = cached {
+            return pair;
+        }
+
+        let a = step as f32 / 16.0;
+        let entry = &libluna_core::egg::THANKS[index];
+        let mut shaped = self.shaped.borrow_mut();
+        let shaped = shaped.get_or_insert_with(ShapedText::new);
+        let name = shaped.render_centered(
+            entry.language,
+            px * 0.85,
+            weight::MEDIUM,
+            Color::rgba(0.62, 0.70, 0.86, a),
+            max_width,
+        );
+        let body = shaped.render_centered(
+            &libluna_core::egg::thanks_block(entry),
+            px,
+            weight::NORMAL,
+            Color::rgba(0.92, 0.94, 1.0, a),
+            max_width,
+        );
+        *self.art.borrow_mut() = Some(EggArt {
+            key,
+            name: name.clone(),
+            body: body.clone(),
+        });
+        (name, body)
+    }
+}
+
+impl Default for EggState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Otwarte menu kontekstowe: widget, jego prostokąt i akcje wierszy.
 struct ContextMenu {
     menu: Menu,
@@ -71,8 +166,18 @@ struct ContextMenu {
     actions: Vec<Option<ContextAction>>,
 }
 
+/// Stan wyszukiwania w buforze aktywnej zakładki.
+#[derive(Debug, Default)]
+struct SearchState {
+    active: bool,
+    query: String,
+    hits: Vec<crate::term::SearchHit>,
+    current: Option<usize>,
+}
+
 /// Stan aplikacji.
 pub struct App {
+    i18n: Rc<RefCell<LunaI18n>>,
     panes: Vec<Pane>,
     active: usize,
     /// Polecenie z `-e` / pierwszego argumentu; `None` = powłoka użytkownika.
@@ -96,11 +201,30 @@ pub struct App {
     pending_minimize: bool,
     pending_maximize: bool,
     pending_move: bool,
+    /// Ostatnio wpisane znaki (bez Entera) — do rozpoznania sekretnego kodu.
+    typed: String,
+    /// Scena księżycowego jajka (otwarta kodem wpisanym w terminalu).
+    egg: Option<EggState>,
+    /// Wyszukiwanie w buforze aktywnej zakładki.
+    search: SearchState,
 }
 
 impl App {
     pub fn new(command: Option<(String, Vec<String>)>, prefs: Prefs) -> Self {
+        Self::with_i18n(
+            command,
+            prefs,
+            Rc::new(RefCell::new(crate::i18n::new("en"))),
+        )
+    }
+
+    pub fn with_i18n(
+        command: Option<(String, Vec<String>)>,
+        prefs: Prefs,
+        i18n: Rc<RefCell<LunaI18n>>,
+    ) -> Self {
         Self {
+            i18n,
             panes: Vec::new(),
             active: 0,
             command,
@@ -125,7 +249,25 @@ impl App {
             pending_minimize: false,
             pending_maximize: false,
             pending_move: false,
+            typed: String::new(),
+            egg: None,
+            search: SearchState::default(),
         }
+    }
+
+    /// Translates a key using this application's own i18n instance.
+    pub fn tr(&self, key: &str) -> String {
+        self.i18n.borrow().tr(key).to_owned()
+    }
+
+    /// Translates a key with `{arguments}` using this application's own i18n instance.
+    pub fn tr_args(&self, key: &str, args: &[(&str, &str)]) -> String {
+        self.i18n.borrow().tr_args(key, args)
+    }
+
+    /// Shared i18n instance for this application.
+    pub fn i18n(&self) -> &Rc<RefCell<LunaI18n>> {
+        &self.i18n
     }
 
     fn pane(&self) -> &Pane {
@@ -142,7 +284,7 @@ impl App {
             .iter()
             .map(|pane| {
                 if pane.term.title.is_empty() {
-                    libluna_i18n::tr("Terminal")
+                    self.tr("Terminal")
                 } else {
                     pane.term.title.clone()
                 }
@@ -154,7 +296,7 @@ impl App {
         self.titles()
             .get(self.active)
             .cloned()
-            .unwrap_or_else(|| libluna_i18n::tr("Terminal"))
+            .unwrap_or_else(|| self.tr("Terminal"))
     }
 
     fn start(&mut self, frame: &mut Frame, theme: &Theme) {
@@ -217,7 +359,7 @@ impl App {
             Err(err) => {
                 let message = format!(
                     "\x1b[1;31m{}\x1b[0m\r\n{err}\r\n",
-                    libluna_i18n::tr("Luna Terminal: cannot start the pseudoterminal")
+                    self.tr("Luna Terminal: cannot start the pseudoterminal")
                 );
                 term.feed(message.as_bytes());
                 None
@@ -290,6 +432,7 @@ impl App {
         let mut close_due = Vec::new();
         let mut next_deadline: Option<Duration> = None;
         let hold = self.hold_open;
+        let exited_label = self.tr("process exited");
         for (index, pane) in self.panes.iter_mut().enumerate() {
             let events = pane
                 .pty
@@ -314,10 +457,7 @@ impl App {
                     }
                     PtyEvent::Exited(code) => {
                         if !hold && pane.close_at.is_none() {
-                            let note = format!(
-                                "\r\n\x1b[2m[{}: {code}]\x1b[0m\r\n",
-                                libluna_i18n::tr("process exited")
-                            );
+                            let note = format!("\r\n\x1b[2m[{}: {code}]\x1b[0m\r\n", exited_label);
                             pane.term.feed(note.as_bytes());
                             pane.close_at = Some(Instant::now() + Duration::from_millis(450));
                         }
@@ -343,17 +483,71 @@ impl App {
     }
 
     fn copy_selection(&mut self, frame: &mut Frame) {
-        let Some(selection) = self.selection else {
+        let Some(text) = self.selected_text() else {
             return;
         };
-        let Some(pane) = self.panes.get(self.active) else {
-            return;
-        };
-        let (start, end) = selection.normalized();
-        let text = pane.term.text_between(start, end);
-        if !text.is_empty() {
-            frame.copy_to_clipboard(text);
+        frame.copy_to_clipboard(text);
+    }
+
+    /// Wysyła bieżące zaznaczenie do **selekcji pierwotnej** (PRIMARY).
+    ///
+    /// Tak działa X11: zaznaczenie od razu trafia do PRIMARY i środkowy przycisk
+    /// wkleja je w innym oknie, bez `Ctrl+C`.
+    fn copy_selection_to_primary(&mut self, frame: &mut Frame) {
+        if let Some(text) = self.selected_text() {
+            frame.copy_to_primary(text);
         }
+    }
+
+    /// Zaznaczony tekst z aktywnej zakładki (przycięty po bokach, jak w Xtermie).
+    fn selected_text(&self) -> Option<String> {
+        let sel = self.selection?;
+        let (start, end) = sel.normalized();
+        let text = self.pane().term.text_between(start, end);
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Otwiera pasek wyszukiwania i od razu szuka bieżącej frazy.
+    fn open_search(&mut self, frame: &mut Frame) {
+        self.search.active = true;
+        self.recompute_search();
+        frame.request_frame();
+    }
+
+    fn close_search(&mut self) {
+        self.search.active = false;
+        self.search.query.clear();
+        self.search.hits.clear();
+        self.search.current = None;
+    }
+
+    /// Przelicza trafienia po zmianie frazy i pokazuje pierwsze z nich.
+    fn recompute_search(&mut self) {
+        self.search.hits = self.pane().term.find(&self.search.query);
+        self.search.current = (!self.search.hits.is_empty()).then_some(0);
+        self.scroll_to_current_search();
+    }
+
+    fn scroll_to_current_search(&mut self) {
+        if let Some(hit) = self
+            .search
+            .current
+            .and_then(|index| self.search.hits.get(index).copied())
+        {
+            self.pane_mut().term.scroll_to_line(hit.line);
+        }
+    }
+
+    /// Przejście do kolejnego (`1`) albo poprzedniego (`-1`) trafienia.
+    fn search_step(&mut self, delta: i32) {
+        let total = self.search.hits.len();
+        if total == 0 {
+            self.search.current = None;
+            return;
+        }
+        let current = self.search.current.unwrap_or(0) as i32;
+        self.search.current = Some((current + delta).rem_euclid(total as i32) as usize);
+        self.scroll_to_current_search();
     }
 
     fn paste(&mut self, text: &str) {
@@ -384,36 +578,36 @@ impl App {
         self.context_menu = None;
     }
 
-    fn open_context_menu(&mut self, text: &TextEngine, size: Size, theme: &Theme, at: Point) {
+    fn open_context_menu(&mut self, text: &dyn TextLayout, size: Size, theme: &Theme, at: Point) {
         let selected = self
             .selection
             .is_some_and(|selection| !selection.is_empty());
         let mut entries = Vec::new();
         let mut actions = Vec::new();
 
-        let copy = MenuEntry::action(libluna_i18n::tr("Copy")).shortcut("Ctrl+Shift+C");
+        let copy = MenuEntry::action(self.tr("Copy")).shortcut("Ctrl+Shift+C");
         entries.push(if selected { copy } else { copy.disabled() });
         actions.push(Some(ContextAction::Copy));
 
-        let cut = MenuEntry::action(libluna_i18n::tr("Cut")).shortcut("Ctrl+Shift+X");
+        let cut = MenuEntry::action(self.tr("Cut")).shortcut("Ctrl+Shift+X");
         entries.push(if selected { cut } else { cut.disabled() });
         actions.push(Some(ContextAction::Cut));
 
-        entries.push(MenuEntry::action(libluna_i18n::tr("Paste")).shortcut("Ctrl+Shift+V"));
+        entries.push(MenuEntry::action(self.tr("Paste")).shortcut("Ctrl+Shift+V"));
         actions.push(Some(ContextAction::Paste));
         entries.push(MenuEntry::separator());
         actions.push(None);
-        entries.push(MenuEntry::action(libluna_i18n::tr("Select All")));
+        entries.push(MenuEntry::action(self.tr("Select All")));
         actions.push(Some(ContextAction::SelectAll));
         entries.push(MenuEntry::separator());
         actions.push(None);
-        entries.push(MenuEntry::action(libluna_i18n::tr("New Tab")).shortcut("Ctrl+Shift+T"));
+        entries.push(MenuEntry::action(self.tr("New Tab")).shortcut("Ctrl+Shift+T"));
         actions.push(Some(ContextAction::NewTab));
         if self.panes.len() > 1 {
-            entries.push(MenuEntry::action(libluna_i18n::tr("Close Tab")).shortcut("Ctrl+Shift+W"));
+            entries.push(MenuEntry::action(self.tr("Close Tab")).shortcut("Ctrl+Shift+W"));
             actions.push(Some(ContextAction::CloseTab));
         }
-        entries.push(MenuEntry::action(libluna_i18n::tr("Settings")).shortcut("Ctrl+,"));
+        entries.push(MenuEntry::action(self.tr("Settings")).shortcut("Ctrl+,"));
         actions.push(Some(ContextAction::Settings));
 
         let menu = Menu::new(entries);
@@ -493,6 +687,59 @@ impl App {
             return;
         }
 
+        // Wyszukiwanie przechwytuje klawiaturę: Ctrl+Shift+F zamyka, Esc zamyka,
+        // Enter/Shift+Enter skacze po trafieniach, a wpisany tekst jest frazą.
+        if self.search.active {
+            if ctrl && shift && matches!(ke.keysym, 0x46 | 0x66) {
+                self.close_search();
+                frame.request_frame();
+                return;
+            }
+            match ke.keysym {
+                0xff1b => {
+                    self.close_search();
+                    frame.request_frame();
+                    return;
+                }
+                0xff0d | 0xff8d => {
+                    self.search_step(if shift { -1 } else { 1 });
+                    frame.request_frame();
+                    return;
+                }
+                0xff08 => {
+                    self.search.query.pop();
+                    self.recompute_search();
+                    frame.request_frame();
+                    return;
+                }
+                _ => {}
+            }
+            if !ctrl && !ke.modifiers.alt {
+                if let Some(text) = &ke.text {
+                    if !text.is_empty() && !text.chars().any(char::is_control) {
+                        self.search.query.push_str(text);
+                        self.recompute_search();
+                        frame.request_frame();
+                    }
+                }
+            }
+            return;
+        }
+
+        // Scena jajka przechwytuje klawiaturę; Esc ją zamyka.
+        if self.egg.is_some() {
+            if ke.keysym == 0xff1b {
+                self.egg = None;
+                frame.request_frame();
+            }
+            return;
+        }
+
+        // Skróty z Ctrl/Alt przerywają wpisywanie kodu.
+        if ctrl || ke.modifiers.alt {
+            self.typed.clear();
+        }
+
         if ctrl && shift {
             match ke.keysym {
                 0x43 | 0x63 => {
@@ -513,6 +760,10 @@ impl App {
                 }
                 0x4e | 0x6e => {
                     open_window();
+                    return;
+                }
+                0x46 | 0x66 => {
+                    self.open_search(frame);
                     return;
                 }
                 _ => {}
@@ -588,6 +839,14 @@ impl App {
             }
         }
 
+        // Enter po wpisaniu sekretnego kodu otwiera scenę zamiast iść do PTY.
+        if self.note_typed(ke) {
+            self.selection = None;
+            self.dragging = false;
+            frame.request_frame();
+            return;
+        }
+
         // Każde wpisanie klawisza wraca do bieżącego ekranu i czyści zaznaczenie.
         let application_cursor = self.pane().term.application_cursor;
         if let Some(bytes) = encode_key(ke, application_cursor) {
@@ -601,12 +860,61 @@ impl App {
         self.dragging = false;
     }
 
+    /// Śledzi wpisany wiersz. Gdy Enter zamyka dokładnie sekretny kod, zamiast
+    /// wysłać go do powłoki otwiera scenę jajka (zwraca `true`).
+    fn note_typed(&mut self, ke: &KeyEvent) -> bool {
+        if ke.state != ButtonState::Pressed {
+            return false;
+        }
+        match ke.keysym {
+            // Enter i Enter numeryczny.
+            0xff0d | 0xff8d => {
+                let hit = libluna_core::egg::matches(&self.typed);
+                self.typed.clear();
+                if hit {
+                    self.egg = Some(EggState::new());
+                    libluna_core::egg::unlock();
+                    // Kod został już wysłany do powłoki podczas pisania. Ctrl+U
+                    // czyści jej linię, żeby po zamknięciu sceny nie została
+                    // nieuruchomiona komenda `LUNA-5-MOKOSZ`.
+                    if let Some(pty) = &mut self.pane_mut().pty {
+                        let _ = pty.write(b"\x15");
+                    }
+                    return true;
+                }
+                false
+            }
+            // Backspace cofa znak; ruch kursora, Tab i Delete kończą wpisywanie.
+            0xff08 => {
+                self.typed.pop();
+                false
+            }
+            0xff09 | 0xff1b | 0xff50 | 0xff51 | 0xff52 | 0xff53 | 0xff54 | 0xff55 | 0xff56
+            | 0xff57 | 0xffff => {
+                self.typed.clear();
+                false
+            }
+            _ => {
+                if let Some(text) = ke.text.as_deref() {
+                    if !text.is_empty() && !text.chars().all(char::is_control) {
+                        self.typed.push_str(text);
+                        let len = self.typed.chars().count();
+                        if len > 96 {
+                            self.typed = self.typed.chars().skip(len - 96).collect();
+                        }
+                    }
+                }
+                false
+            }
+        }
+    }
+
     fn handle_events(
         &mut self,
         frame: &mut Frame,
         lay: &ui::Layout,
         theme: &Theme,
-        text: &TextEngine,
+        text: &dyn TextLayout,
     ) {
         let events = frame.events.to_vec();
         for event in &events {
@@ -641,7 +949,16 @@ impl App {
                 }
                 Event::Scroll(scroll) => self.scroll(lay, theme, text, scroll),
                 Event::Key(key) if key.state == ButtonState::Pressed => self.key(frame, key, lay),
-                Event::Paste(text) => self.paste(text),
+                Event::Paste(text) => {
+                    if self.search.active {
+                        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                        self.search.query.push_str(&clean);
+                        self.recompute_search();
+                        frame.request_frame();
+                    } else {
+                        self.paste(text);
+                    }
+                }
                 // Upuszczenie plików w oknie terminala wstawia ich ścieżki
                 // (w cudzysłowach, gotowe do użycia w powłoce).
                 Event::Drop { paths, .. } => {
@@ -654,7 +971,7 @@ impl App {
         }
     }
 
-    fn update_hover(&mut self, lay: &ui::Layout, theme: &Theme, text: &TextEngine, p: Point) {
+    fn update_hover(&mut self, lay: &ui::Layout, theme: &Theme, text: &dyn TextLayout, p: Point) {
         if lay.header.contains(p) {
             self.hover = HeaderBar::new()
                 .controls(ControlsSide::Right)
@@ -680,7 +997,7 @@ impl App {
         frame: &mut Frame,
         lay: &ui::Layout,
         theme: &Theme,
-        text: &TextEngine,
+        text: &dyn TextLayout,
         button: &libluna_core::PointerEvent,
     ) {
         let p = button.position;
@@ -703,7 +1020,8 @@ impl App {
         match (button.button, button.state) {
             (PointerButton::Left, ButtonState::Pressed) => {
                 if self.settings_open {
-                    if let Some(hit) = ui::settings_hit(frame.size, theme, p) {
+                    let hit = ui::settings_hit(frame.size, theme, p, &self.i18n.borrow());
+                    if let Some(hit) = hit {
                         self.apply_settings(frame, hit);
                     }
                     return;
@@ -750,10 +1068,15 @@ impl App {
                 if self.selection.is_some_and(Selection::is_empty) {
                     self.selection = None;
                 }
+                // Zaznaczenie od razu staje się PRIMARY — środkowy przycisk
+                // w innym oknie wklei je bez `Ctrl+Shift+C`.
+                self.copy_selection_to_primary(frame);
             }
             (PointerButton::Middle, ButtonState::Pressed) => {
                 if !self.settings_open && lay.area.contains(p) {
-                    frame.paste_from_clipboard();
+                    // Środkowy przycisk = selekcja pierwotna (konwencja X11),
+                    // a nie schowek; `Ctrl+Shift+V` nadal wkleja schowek.
+                    frame.paste_from_primary();
                 }
             }
             (PointerButton::Right, ButtonState::Pressed) => {
@@ -776,7 +1099,7 @@ impl App {
         &mut self,
         lay: &ui::Layout,
         theme: &Theme,
-        text: &TextEngine,
+        text: &dyn TextLayout,
         scroll: &libluna_core::ScrollEvent,
     ) {
         if self.context_menu.is_some() {
@@ -788,13 +1111,14 @@ impl App {
         }
         if self.panes.len() > 1 && lay.tabs.contains(scroll.position) {
             let mut bar = self.tab_bar(lay.tabs, text, theme);
-            if bar.on_scroll(scroll.dy * 40.0, lay.tabs, text, theme) {
+            if bar.on_scroll(scroll.notches_y() * 40.0, lay.tabs, text, theme) {
                 self.tab_scroll = bar.scroll();
             }
             return;
         }
         if lay.area.contains(scroll.position) {
-            let lines = (scroll.dy.abs().ceil() as usize).max(1) * 3;
+            let lines = (scroll.notches_y().abs() * 3.0).round() as usize;
+            let lines = lines.max(1);
             let pane = self.pane_mut();
             if scroll.dy > 0.0 {
                 pane.term.view_down(lines);
@@ -872,7 +1196,7 @@ impl App {
         }
     }
 
-    fn tab_bar(&self, rect: libluna_core::Rect, text: &TextEngine, theme: &Theme) -> TabBar {
+    fn tab_bar(&self, rect: libluna_core::Rect, text: &dyn TextLayout, theme: &Theme) -> TabBar {
         let tabs: Vec<WidgetTab> = self
             .titles()
             .into_iter()
@@ -886,7 +1210,7 @@ impl App {
     }
 
     /// Przewija pasek tak, żeby aktywna zakładka była widoczna.
-    fn ensure_active_tab(&mut self, lay: &ui::Layout, theme: &Theme, text: &TextEngine) {
+    fn ensure_active_tab(&mut self, lay: &ui::Layout, theme: &Theme, text: &dyn TextLayout) {
         if self.panes.len() < 2 {
             return;
         }
@@ -1034,8 +1358,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
-    set_locale(Locale::from_env());
-    libluna_i18n::load_catalogs_from_dirs();
+    let i18n = Rc::new(RefCell::new(crate::i18n::from_config()));
+    let title = i18n.borrow().tr("Terminal").to_owned();
+    let poll_i18n = Rc::clone(&i18n);
 
     let mut prefs = Prefs::load();
     if let Some(size) = std::env::var("LUNA_TERMINAL_FONT_SIZE")
@@ -1045,11 +1370,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     {
         prefs.font_size = size;
     }
-    let system_dark = std::env::var("LUNA_SYSTEM_DARK")
-        .map(|v| !v.is_empty() && v != "0")
-        .unwrap_or(false);
+    let system_dark = libluna_core::system_dark();
 
-    let config = AppConfig::new("Terminal")
+    let config = AppConfig::new(title)
+        .poll(move || poll_i18n.borrow_mut().poll_config())
         .app_id("eu.luna.Terminal")
         .initial_size(900, 600)
         .settings(ThemeSettings::load())
@@ -1058,7 +1382,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .escape_to_exit(false)
         .monospace(true);
 
-    let mut app = App::new(command, prefs);
+    let mut app = App::with_i18n(command, prefs, i18n);
     run_app(config, move |frame: &mut Frame| {
         let theme = frame.settings().resolve_themed(frame.system_dark());
 
@@ -1091,6 +1415,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             app.panes.len(),
         );
         app.ensure_active_tab(&lay, &theme, text);
+        let i18n = app.i18n.borrow();
         let titles = app.titles();
         let view = ui::ViewState {
             term: &app.pane().term,
@@ -1105,6 +1430,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             settings_hover: app.hover_settings,
             font_size: app.prefs.font_size,
             prefs: &app.prefs,
+            egg: app.egg.as_ref(),
+            i18n: &i18n,
+            search: app.search.active.then(|| ui::SearchView {
+                query: &app.search.query,
+                current: app.search.current,
+                hits: &app.search.hits,
+            }),
         };
         ui::paint(frame.scene, &theme, frame.text, frame.size, &view);
         if app.settings_open {
@@ -1115,10 +1447,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 frame.size,
                 &app.prefs,
                 app.pointer,
+                &i18n,
             );
         }
         if let Some(menu) = &app.context_menu {
             ui::paint_context_menu(frame.scene, &theme, frame.text, &menu.menu, menu.panel);
+        }
+        // Scena jajka ma własną animację (gwiazdy, pulsujący księżyc).
+        if app.egg.is_some() {
+            frame.request_frame_after(Duration::from_millis(33));
         }
     })
 }
@@ -1358,6 +1695,7 @@ mod tests {
 
     use super::*;
     use libluna_core::{Modifiers, Size};
+    use libluna_render::TextEngine;
 
     fn key(keysym: u32, text: Option<&str>) -> KeyEvent {
         KeyEvent {
@@ -1460,6 +1798,49 @@ mod tests {
             });
         }
         app
+    }
+
+    #[test]
+    fn typed_secret_code_opens_the_moon_egg() {
+        let state = std::env::temp_dir().join(format!(
+            "luna-terminal-egg-state-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&state);
+        std::env::set_var("XDG_STATE_HOME", &state);
+        let mut app = app_with_panes(1);
+        for ch in libluna_core::egg::CODE.chars() {
+            let text = ch.to_string();
+            assert!(
+                !app.note_typed(&key(ch as u32, Some(&text))),
+                "wpisywanie nie otwiera sceny"
+            );
+        }
+        assert!(app.egg.is_none(), "Enter jeszcze nie padł");
+        assert!(
+            app.note_typed(&key(0xff0d, Some("\r"))),
+            "Enter rozpoznaje kod"
+        );
+        assert!(app.egg.is_some(), "scena jajka otwarta");
+        assert!(
+            state.join("luna").join("moon-egg").is_file(),
+            "znacznik odkrycia"
+        );
+
+        std::env::remove_var("XDG_STATE_HOME");
+        let _ = std::fs::remove_dir_all(state);
+    }
+
+    #[test]
+    fn ordinary_command_goes_to_the_shell() {
+        let mut app = app_with_panes(1);
+        for ch in "ls -la".chars() {
+            let text = ch.to_string();
+            let _ = app.note_typed(&key(ch as u32, Some(&text)));
+        }
+        assert!(!app.note_typed(&key(0xff0d, Some("\r"))));
+        assert!(app.egg.is_none());
     }
 
     #[test]

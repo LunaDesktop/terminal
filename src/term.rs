@@ -14,7 +14,21 @@
 use std::collections::VecDeque;
 
 /// Maksymalna liczba linii historii.
-pub const SCROLLBACK_LIMIT: usize = 2000;
+pub const SCROLLBACK_LIMIT: usize = 10_000;
+
+/// Maksymalna liczba znaków w jednej komórce (bazowy + łączące).
+pub const MAX_CELL_CHARS: usize = 64;
+
+/// Trafienie wyszukiwania w buforze absolutnym (historia + ekran).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchHit {
+    /// Wiersz absolutny (jak [`Terminal::line`]).
+    pub line: usize,
+    /// Pierwsza kolumna trafienia (włącznie).
+    pub start: usize,
+    /// Kolumna za trafieniem (wyłącznie).
+    pub end: usize,
+}
 
 /// Kolor znaku: domyślny z motywu, indeks palety 0–255 albo RGB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -311,6 +325,56 @@ impl Terminal {
     /// Liczba wierszy w buforze absolutnym (historia + bieżący ekran).
     pub fn line_count(&self) -> usize {
         self.scrollback.len() + self.grid().rows
+    }
+
+    /// Szuka `query` (bez wielkości liter) w historii i na ekranie.
+    ///
+    /// Każde trafienie ma zakres kolumn, więc UI może podświetlić dokładnie
+    /// dopasowany fragment, a nie cały wiersz.
+    pub fn find(&self, query: &str) -> Vec<SearchHit> {
+        let needle = query.to_lowercase();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let mut hits = Vec::new();
+        for line in 0..self.line_count() {
+            let cells = self.line(line);
+            // Haystack + mapa „bajt → kolumna” (uwzględnia znaki szerokie i Unicode).
+            let mut hay = String::new();
+            let mut map = Vec::with_capacity(hay.len());
+            for (column, cell) in cells.iter().enumerate() {
+                for ch in cell.text.chars() {
+                    let lowered: String = ch.to_lowercase().collect();
+                    for _ in 0..lowered.len() {
+                        map.push(column);
+                    }
+                    hay.push_str(&lowered);
+                }
+            }
+            let mut from = 0;
+            while let Some(found) = hay[from..].find(&needle) {
+                let start_byte = from + found;
+                let end_byte = start_byte + needle.len();
+                let start = map.get(start_byte).copied().unwrap_or(0);
+                let end = map
+                    .get(end_byte.saturating_sub(1))
+                    .copied()
+                    .map_or(start + 1, |column| column + 1);
+                hits.push(SearchHit { line, start, end });
+                from = end_byte;
+                if from >= hay.len() {
+                    break;
+                }
+            }
+        }
+        hits
+    }
+
+    /// Przewija widok tak, żeby wiersz absolutny był widoczny przy górnej krawędzi.
+    pub fn scroll_to_line(&mut self, line: usize) {
+        let max_start = self.line_count().saturating_sub(self.grid().rows);
+        let start = line.min(max_start);
+        self.scroll_offset = self.scrollback.len().saturating_sub(start);
     }
 
     /// Indeks pierwszego wiersza widoku w buforze absolutnym.
@@ -1060,6 +1124,9 @@ impl Terminal {
                 0
             };
             g.cells[index].text.push(ch);
+            if g.cells[index].text.chars().count() > MAX_CELL_CHARS {
+                g.cells[index].text.pop();
+            }
             return;
         }
 
@@ -1237,6 +1304,20 @@ mod tests {
     }
 
     #[test]
+    fn marks_and_combining_characters_are_bounded() {
+        let mut t = term();
+        let mut bytes = vec![b'a'];
+        for _ in 0..200 {
+            bytes.extend_from_slice("\u{0301}".as_bytes());
+        }
+        t.feed(&bytes);
+        assert!(
+            t.view_row(0, 0)[0].text.chars().count() <= MAX_CELL_CHARS,
+            "komórka nie może rosnąć bez limitu"
+        );
+    }
+
+    #[test]
     fn writes_text_and_wraps() {
         let mut t = term();
         t.feed(b"abcde");
@@ -1344,6 +1425,33 @@ mod tests {
         t.resize(2, 1);
         assert_eq!(t.cols(), 2);
         assert_eq!(t.cursor().0, 1);
+    }
+
+    #[test]
+    fn searches_case_insensitively_and_maps_columns() {
+        let mut t = Terminal::new(20, 4);
+        t.feed(b"Ala ma kota\r\nkot ma Ala\r\n");
+        let hits = t.find("ala");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].line, 0);
+        assert_eq!((hits[0].start, hits[0].end), (0, 3));
+        assert_eq!(hits[1].line, 1);
+        assert_eq!((hits[1].start, hits[1].end), (7, 10));
+        assert!(t.find("brak").is_empty());
+    }
+
+    #[test]
+    fn scroll_to_line_reveals_history_and_screen() {
+        let mut t = term();
+        for i in 0..40 {
+            t.feed(format!("linia {i}\r\n").as_bytes());
+        }
+        let lines = t.line_count();
+        t.scroll_to_line(lines - 3);
+        assert!(t.view_start() <= lines - 3);
+        assert!(t.view_start() + t.rows() > lines - 3);
+        t.scroll_to_line(0);
+        assert_eq!(t.view_start(), 0);
     }
 
     #[test]

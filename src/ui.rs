@@ -6,12 +6,12 @@
 //! to znacznie mniej wywołań niż rysowanie znaku po znaku.
 
 use libluna_core::style::weight;
-use libluna_core::{Color, IconTheme, Insets, Point, Rect, Size, Theme};
+use libluna_core::{Color, Insets, Point, Rect, Size, Theme};
 use libluna_i18n::LunaI18n;
 use libluna_render::{Scene, TextLayout};
 use libluna_widgets::{
-    icon, Button, ControlsSide, HeaderBar, IconName, Menu, PaintCtx, PreferencesDialog, Tab,
-    TabBar, ViewSwitcher, WindowControl,
+    glass, Button, ControlsSide, HeaderBar, IconButton, IconName, Menu, PaintCtx,
+    PreferencesDialog, Tab, TabBar, ViewSwitcher, WindowControl,
 };
 
 use crate::prefs::{CursorShape, Prefs, Preset, Scheme};
@@ -403,7 +403,13 @@ pub fn paint(
     let mut ctx = PaintCtx::new(scene, theme, text);
     let palette = Palette::new(theme, view.prefs);
 
-    ctx.scene.fill_rect(lay.area, palette.bg);
+    // W motywie szkła terminal pozostaje czytelny, ale tło nie zasłania aurory.
+    let area_bg = if glass::enabled(theme) {
+        palette.bg.with_alpha(palette.bg.a.min(0.72))
+    } else {
+        palette.bg
+    };
+    ctx.scene.fill_rect(lay.area, area_bg);
     HeaderBar::new()
         .controls(ControlsSide::Right)
         .paint(&mut ctx, lay.header, view.hover);
@@ -421,13 +427,12 @@ pub fn paint(
             theme.colors.text,
         );
     }
-    header_button(&mut ctx, lay.plus, IconName::Plus, view.plus_hover);
-    header_button(
-        &mut ctx,
-        lay.settings,
-        IconName::Settings,
-        view.settings_hover,
-    );
+    let mut plus = IconButton::new(IconName::Plus);
+    plus.set_hovered(view.plus_hover);
+    plus.paint(&mut ctx, lay.plus);
+    let mut settings = IconButton::new(IconName::Settings);
+    settings.set_hovered(view.settings_hover);
+    settings.paint(&mut ctx, lay.settings);
 
     ctx.scene.push_clip(lay.inner);
     let blank = Cell::default();
@@ -715,24 +720,6 @@ fn moon_art() -> Vec<String> {
         out.push(line);
     }
     out
-}
-
-fn header_button(ctx: &mut PaintCtx, rect: Rect, name: IconName, hover: bool) {
-    if hover {
-        ctx.scene
-            .fill_rounded_rect(rect, 6.0, ctx.theme.colors.shade);
-    }
-    // Pasek tytułu to zestaw symbolicznych kontrolek — wszystkie muszą być
-    // jednokolorowe jak „×”/„−”/„□”. Wymuszamy styl monochromatyczny, bo inaczej
-    // „Ustawienia” brały pastelową (lub zewnętrzną) ikonę z zestawu i odstawały
-    // od reszty paska.
-    icon::paint_icon_themed(
-        ctx,
-        name,
-        rect.deflate(Insets::splat(6.0)),
-        ctx.theme.colors.text,
-        IconTheme::Monochrome,
-    );
 }
 
 fn tab_bar(view: &ViewState<'_>, rect: Rect, text: &dyn TextLayout, theme: &Theme) -> TabBar {

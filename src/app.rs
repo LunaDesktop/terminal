@@ -33,6 +33,8 @@ struct Pane {
     term: Terminal,
     pty: Option<Pty>,
     close_at: Option<Instant>,
+    /// Tekst do wpisania w powłoce po pierwszym wyjściu (np. ścieżka pliku).
+    prefill: Option<String>,
 }
 
 /// Zaznaczenie w buforze absolutnym (wiersz liczony od najstarszej linii historii).
@@ -182,6 +184,8 @@ pub struct App {
     active: usize,
     /// Polecenie z `-e` / pierwszego argumentu; `None` = powłoka użytkownika.
     command: Option<(String, Vec<String>)>,
+    /// Tekst z `--prefill`, wpisywany w pierwszej zakładce po starcie powłoki.
+    prefill: Option<String>,
     started: bool,
     prefs: Prefs,
     hover: Option<WindowControl>,
@@ -228,6 +232,7 @@ impl App {
             panes: Vec::new(),
             active: 0,
             command,
+            prefill: None,
             started: false,
             prefs,
             hover: None,
@@ -253,6 +258,11 @@ impl App {
             egg: None,
             search: SearchState::default(),
         }
+    }
+
+    /// Ustawia tekst wpisywany w pierwszej zakładce po starcie powłoki.
+    pub fn set_prefill(&mut self, prefill: Option<String>) {
+        self.prefill = prefill;
     }
 
     /// Translates a key using this application's own i18n instance.
@@ -309,7 +319,12 @@ impl App {
         self.panes.clear();
         self.active = 0;
         let command = self.command.clone();
-        self.open_pane(lay.cols, lay.rows, wake, command);
+        let prefill = if command.is_some() {
+            None
+        } else {
+            self.prefill.take()
+        };
+        self.open_pane(lay.cols, lay.rows, wake, command, prefill);
     }
 
     fn sync_layout(&mut self, frame: &Frame, theme: &Theme) {
@@ -343,6 +358,7 @@ impl App {
         rows: usize,
         wake: Option<WakeHandle>,
         command: Option<(String, Vec<String>)>,
+        prefill: Option<String>,
     ) {
         let cols16 = cols.min(u16::MAX as usize) as u16;
         let rows16 = rows.min(u16::MAX as usize) as u16;
@@ -369,6 +385,7 @@ impl App {
             term,
             pty,
             close_at: None,
+            prefill,
         });
         self.active = self.panes.len() - 1;
         self.selection = None;
@@ -379,7 +396,7 @@ impl App {
     fn new_tab(&mut self, frame: &mut Frame) {
         let (cols, rows) = (self.pane().term.cols(), self.pane().term.rows());
         let wake = Some(frame.waker());
-        self.open_pane(cols, rows, wake, None);
+        self.open_pane(cols, rows, wake, None, None);
         self.tab_scroll = 0.0;
         frame.request_frame();
     }
@@ -452,6 +469,14 @@ impl App {
                         if !responses.is_empty() {
                             if let Some(pty) = &mut pane.pty {
                                 let _ = pty.write(&responses);
+                            }
+                        }
+                        // Po pierwszym wyjściu powłoka ma już tryb surowy
+                        // (readline/ZLE) i prompt — można bezpiecznie wpisać
+                        // tekst z `--prefill`, pozostawiając go do edycji.
+                        if let Some(text) = pane.prefill.take() {
+                            if let Some(pty) = &mut pane.pty {
+                                let _ = pty.write(text.as_bytes());
                             }
                         }
                     }
@@ -1352,7 +1377,7 @@ fn line_selection(term: &Terminal, (row, _): (usize, usize)) -> Selection {
 
 /// Uruchamia terminal.
 pub fn run() -> Result<(), Box<dyn Error>> {
-    let (command, help) = parse_args();
+    let (command, prefill, help) = parse_args();
     if help {
         print_help();
         return Ok(());
@@ -1383,6 +1408,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .monospace(true);
 
     let mut app = App::with_i18n(command, prefs, i18n);
+    app.set_prefill(prefill);
     run_app(config, move |frame: &mut Frame| {
         let theme = frame.settings().resolve_themed(frame.system_dark());
 
@@ -1471,9 +1497,14 @@ fn open_window() {
     }
 }
 
-fn parse_args() -> (Option<(String, Vec<String>)>, bool) {
+fn parse_args() -> (Option<(String, Vec<String>)>, Option<String>, bool) {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    parse_args_from(&args)
+}
+
+fn parse_args_from(args: &[String]) -> (Option<(String, Vec<String>)>, Option<String>, bool) {
     let mut command = None;
+    let mut prefill = None;
     let mut help = false;
     let mut i = 0;
     while i < args.len() {
@@ -1481,6 +1512,18 @@ fn parse_args() -> (Option<(String, Vec<String>)>, bool) {
             "-h" | "--help" => {
                 help = true;
                 break;
+            }
+            "--prefill" => {
+                if let Some(text) = args.get(i + 1) {
+                    prefill = Some(text.clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            value if value.starts_with("--prefill=") => {
+                prefill = Some(value["--prefill=".len()..].to_owned());
+                i += 1;
             }
             "-e" | "--" => {
                 if let Some(program) = args.get(i + 1) {
@@ -1495,15 +1538,17 @@ fn parse_args() -> (Option<(String, Vec<String>)>, bool) {
             _ => i += 1,
         }
     }
-    (command, help)
+    (command, prefill, help)
 }
 
 fn print_help() {
     println!(
         "luna-terminal — terminal Luny (libLuna)\n\n\
-         Użycie: luna-terminal [polecenie [argumenty…]]\n  \
+         Użycie: luna-terminal [--prefill TEKST] [polecenie [argumenty…]]\n  \
            luna-terminal                 uruchamia $SHELL (domyślnie /bin/sh)\n  \
-           luna-terminal -e htop         uruchamia podane polecenie\n\n\
+           luna-terminal -e htop         uruchamia podane polecenie\n  \
+           luna-terminal --prefill /ścieżka/plik.txt\n\
+                                         wpisuje tekst w prompt po starcie\n\n\
          Skróty:\n  \
            Ctrl+Shift+C / Ctrl+Shift+V   kopiuj / wklej\n  \
            Ctrl+Shift+T / Ctrl+Shift+W   nowa / zamknij zakładkę\n  \
@@ -1795,6 +1840,7 @@ mod tests {
                 term: Terminal::new(20, 4),
                 pty: None,
                 close_at: None,
+                prefill: None,
             });
         }
         app
@@ -1928,5 +1974,27 @@ mod tests {
         assert_eq!(control_byte(0x7a), Some(0x1a));
         assert_eq!(control_byte(0x5b), Some(0x1b));
         assert_eq!(control_byte(0x31), None);
+    }
+
+    #[test]
+    fn parses_prefill_argument() {
+        let args =
+            |list: &[&str]| -> Vec<String> { list.iter().map(|arg| (*arg).to_owned()).collect() };
+        assert_eq!(
+            parse_args_from(&args(&["--prefill", "/tmp/plik.txt"])),
+            (None, Some("/tmp/plik.txt".to_owned()), false)
+        );
+        assert_eq!(
+            parse_args_from(&args(&["--prefill=/tmp/plik.txt"])),
+            (None, Some("/tmp/plik.txt".to_owned()), false)
+        );
+        assert_eq!(
+            parse_args_from(&args(&["--prefill", "/tmp/a", "-e", "htop"])),
+            (
+                Some(("htop".to_owned(), vec![])),
+                Some("/tmp/a".to_owned()),
+                false
+            )
+        );
     }
 }

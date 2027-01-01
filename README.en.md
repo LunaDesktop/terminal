@@ -31,6 +31,10 @@ cargo run --release
 - Polish docs: <https://luna.paganlinux.eu/docs/>
 - API index: <https://luna.paganlinux.eu/en/docs/api.html>
 
+## Demo
+
+![Luna Terminal — pag](docs/images/demo-terminal-pag.gif)
+
 ## Screenshots
 
 ![Luna Terminal](docs/images/luna-terminal.png)

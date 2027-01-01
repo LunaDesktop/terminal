@@ -1424,6 +1424,72 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         );
         let text = frame.text;
         app.handle_events(frame, &lay, &theme, text);
+        let menu_actions: Vec<String> = frame
+            .events
+            .iter()
+            .filter_map(|ev| match ev {
+                libluna_core::Event::MenuAction(id) => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        for action in menu_actions {
+            match action.as_str() {
+                "file.new_tab" => app.context_action(frame, ContextAction::NewTab),
+                "file.close_tab" => app.context_action(frame, ContextAction::CloseTab),
+                "file.settings" => app.context_action(frame, ContextAction::Settings),
+                "edit.copy" => app.context_action(frame, ContextAction::Copy),
+                "edit.paste" => app.context_action(frame, ContextAction::Paste),
+                "edit.select_all" => app.context_action(frame, ContextAction::SelectAll),
+                "view.zoom_in" => {
+                    app.zoom(1.0);
+                    frame.request_frame();
+                }
+                "view.zoom_out" => {
+                    app.zoom(-1.0);
+                    frame.request_frame();
+                }
+                "view.zoom_reset" => {
+                    app.prefs.font_size = crate::prefs::DEFAULT_FONT_SIZE;
+                    app.prefs.save();
+                    frame.request_frame();
+                }
+                _ => {}
+            }
+        }
+        {
+            use libluna_core::{GlobalMenu, GlobalMenuItem as Item};
+            let menu = GlobalMenu::new(app.tr("Terminal"))
+                .menu(
+                    app.tr("File"),
+                    vec![
+                        Item::action("file.new_tab", app.tr("New tab")).shortcut("Ctrl+Shift+T"),
+                        Item::action("file.close_tab", app.tr("Close tab"))
+                            .shortcut("Ctrl+Shift+W"),
+                        Item::separator(),
+                        Item::action("file.settings", app.tr("Settings")).shortcut("Ctrl+,"),
+                    ],
+                )
+                .menu(
+                    app.tr("Edit"),
+                    vec![
+                        Item::action("edit.copy", app.tr("Copy"))
+                            .shortcut("Ctrl+Shift+C")
+                            .enabled(app.selection.is_some()),
+                        Item::action("edit.paste", app.tr("Paste")).shortcut("Ctrl+Shift+V"),
+                        Item::separator(),
+                        Item::action("edit.select_all", app.tr("Select all")),
+                    ],
+                )
+                .menu(
+                    app.tr("View"),
+                    vec![
+                        Item::action("view.zoom_in", app.tr("Zoom in")).shortcut("Ctrl++"),
+                        Item::action("view.zoom_out", app.tr("Zoom out")).shortcut("Ctrl+-"),
+                        Item::action("view.zoom_reset", app.tr("Reset zoom")).shortcut("Ctrl+0"),
+                    ],
+                );
+            frame.set_global_menu(&menu);
+        }
         app.apply_pending(frame);
         app.sync_layout(frame, &theme);
 
